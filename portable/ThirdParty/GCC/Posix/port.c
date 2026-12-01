@@ -111,6 +111,7 @@ static BaseType_t xSchedulerEnd = pdFALSE;
 static pthread_t hTimerTickThread;
 static bool xTimerTickThreadShouldRun;
 static uint64_t prvStartTimeNs;
+static uint64_t ullTicksDelivered;
 static pthread_key_t xThreadKey = 0;
 /*-----------------------------------------------------------*/
 
@@ -438,9 +439,26 @@ static uint64_t prvGetTimeNs( void )
 }
 /*-----------------------------------------------------------*/
 
-/* commented as part of the code below in vPortSystemTickHandler,
- * to adjust timing according to full demo requirements */
-/* static uint64_t prvTickCount; */
+/*
+ * The tick count follows host CLOCK_MONOTONIC: tick k falls due
+ * k / configTICK_RATE_HZ seconds after the scheduler started. Split into
+ * whole seconds and the remainder so neither product can overflow.
+ */
+static uint64_t prvTicksDueAt( uint64_t ullNowNs )
+{
+    uint64_t ullElapsedNs = ullNowNs - prvStartTimeNs;
+
+    return ( ullElapsedNs / 1000000000ULL ) * ( uint64_t ) configTICK_RATE_HZ +
+           ( ( ullElapsedNs % 1000000000ULL ) * ( uint64_t ) configTICK_RATE_HZ ) / 1000000000ULL;
+}
+
+static uint64_t prvTickDueNs( uint64_t ullTick )
+{
+    return prvStartTimeNs +
+           ( ullTick / ( uint64_t ) configTICK_RATE_HZ ) * 1000000000ULL +
+           ( ( ullTick % ( uint64_t ) configTICK_RATE_HZ ) * 1000000000ULL ) / ( uint64_t ) configTICK_RATE_HZ;
+}
+/*-----------------------------------------------------------*/
 
 static void * prvTimerTickHandler( void * arg )
 {
@@ -452,13 +470,30 @@ static void * prvTimerTickHandler( void * arg )
 
     while( xTimerTickThreadShouldRun )
     {
+        uint64_t ullNextNs;
+        struct timespec xNext;
+        Thread_t * thread;
+
         /*
          * signal to the active task to cause tick handling or
          * preemption (if enabled)
          */
-        Thread_t * thread = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
+        thread = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
         pthread_kill( thread->pthread, SIGALRM );
-        usleep( portTICK_RATE_MICROSECONDS );
+
+        /*
+         * Sleep until the next tick falls due on the host clock, not for a
+         * fixed period: a relative sleep overshoots by the wakeup latency
+         * every time. The handler delivers whatever ticks are owed, so a
+         * late wakeup or a coalesced signal costs no time.
+         */
+        ullNextNs = prvTickDueNs( prvTicksDueAt( prvGetTimeNs() ) + 1 );
+        xNext.tv_sec = ( time_t ) ( ullNextNs / 1000000000ULL );
+        xNext.tv_nsec = ( long ) ( ullNextNs % 1000000000ULL );
+
+        while( clock_nanosleep( CLOCK_MONOTONIC, TIMER_ABSTIME, &xNext, NULL ) == EINTR )
+        {
+        }
     }
 
     return NULL;
@@ -471,10 +506,12 @@ static void * prvTimerTickHandler( void * arg )
  */
 void prvSetupTimerInterrupt( void )
 {
+    /* The time base is set before the thread that reads it starts. */
+    prvStartTimeNs = prvGetTimeNs();
+    ullTicksDelivered = 0;
+
     xTimerTickThreadShouldRun = true;
     pthread_create( &hTimerTickThread, NULL, prvTimerTickHandler, NULL );
-
-    prvStartTimeNs = prvGetTimeNs();
 }
 /*-----------------------------------------------------------*/
 
@@ -484,6 +521,8 @@ static void vPortSystemTickHandler( int sig )
     {
         Thread_t * pxThreadToSuspend;
         Thread_t * pxThreadToResume;
+        uint64_t ullTicksDue;
+        BaseType_t xSwitchRequired = pdFALSE;
 
         ( void ) sig;
 
@@ -491,7 +530,25 @@ static void vPortSystemTickHandler( int sig )
 
         pxThreadToSuspend = prvGetThreadFromTask( xTaskGetCurrentTaskHandle() );
 
-        if( xTaskIncrementTick() != pdFALSE )
+        /*
+         * Deliver every tick owed by the host clock, not one per signal.
+         * A signal arriving late, or two coalesced into one pending
+         * SIGALRM, would otherwise lose those ticks for good, and the tick
+         * count would fall behind real time under host load.
+         */
+        ullTicksDue = prvTicksDueAt( prvGetTimeNs() );
+
+        while( ullTicksDelivered < ullTicksDue )
+        {
+            ullTicksDelivered++;
+
+            if( xTaskIncrementTick() != pdFALSE )
+            {
+                xSwitchRequired = pdTRUE;
+            }
+        }
+
+        if( xSwitchRequired != pdFALSE )
         {
             /* Select Next Task. */
             vTaskSwitchContext();
